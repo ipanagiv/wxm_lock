@@ -1,34 +1,29 @@
 'use client'
 
-import { useAccount } from 'wagmi'
-import { useReadContract, useWriteContract } from 'wagmi'
-import { useQuery } from '@tanstack/react-query'
-import { formatEther, parseEther } from 'viem'
-import { contract, WXM_TOKEN } from '@/lib/contract'
-import { useState, useEffect } from 'react'
-import { useChainId } from 'wagmi'
+import { useState } from 'react'
+import {
+  useAccount,
+  useChainId,
+  usePublicClient,
+  useReadContract,
+  useReadContracts,
+  useWriteContract,
+} from 'wagmi'
+import { erc20Abi, formatEther, parseEther } from 'viem'
 import { mainnet, sepolia, arbitrum, arbitrumSepolia } from 'wagmi/chains'
+import { contract, WXM_TOKEN } from '@/lib/contract'
 
 type ChainId = typeof mainnet.id | typeof sepolia.id | typeof arbitrum.id | typeof arbitrumSepolia.id
-
-interface Lock {
-  amount: bigint
-  lockTime: bigint
-  unlockTime: bigint
-  withdrawn: boolean
-}
-
-type LockResult = [bigint, bigint, bigint, boolean]
 
 export function useLocks() {
   const { address } = useAccount()
   const chainId = useChainId() as ChainId
+  const publicClient = usePublicClient()
   const [amount, setAmount] = useState('')
-  const [lockCount, setLockCount] = useState<number>(0)
-  const [locks, setLocks] = useState<Lock[]>([])
+  const wxmToken = WXM_TOKEN[chainId] as `0x${string}` | undefined
 
-  // Read contract data
-  const { data: totalLocked, isLoading: isLoadingTotal } = useReadContract({
+  // Contract-wide data
+  const { data: totalLocked, isLoading: isLoadingTotal, refetch: refetchTotal } = useReadContract({
     ...contract,
     functionName: 'totalLocked',
   })
@@ -43,113 +38,128 @@ export function useLocks() {
     functionName: 'token',
   })
 
-  // Get token balance
-  const { data: tokenBalance, isLoading: isLoadingBalance } = useReadContract({
-    address: WXM_TOKEN[chainId] as `0x${string}`,
-    abi: [
-      {
-        inputs: [{ name: 'account', type: 'address' }],
-        name: 'balanceOf',
-        outputs: [{ name: '', type: 'uint256' }],
-        stateMutability: 'view',
-        type: 'function',
-      },
-    ],
+  // User's WXM balance
+  const { data: tokenBalance, isLoading: isLoadingBalance, refetch: refetchBalance } = useReadContract({
+    address: wxmToken,
+    abi: erc20Abi,
     functionName: 'balanceOf',
-    args: [address as `0x${string}`],
+    args: address ? [address] : undefined,
     query: {
-      enabled: !!address,
-      refetchInterval: 5000, // Refetch every 5 seconds
+      enabled: !!address && !!wxmToken,
+      refetchInterval: 5000,
     },
   })
 
-  // Get lock count for the user
-  const { data: userLockCount, isLoading: isLoadingLockCount } = useReadContract({
+  // Number of locks the user has, then one getLock call per lock
+  const { data: userLockCount, isLoading: isLoadingLockCount, refetch: refetchLockCount } = useReadContract({
     ...contract,
     functionName: 'getLockCount',
-    args: [address as `0x${string}`],
-    query: {
-      enabled: !!address,
-    },
+    args: address ? [address] : undefined,
+    query: { enabled: !!address },
   })
 
-  // Fetch all locks for the user
-  useEffect(() => {
-    const fetchLocks = async () => {
-      if (!address || !userLockCount) return
+  const lockCount = userLockCount ? Number(userLockCount) : 0
+  const { data: lockResults, isLoading: isLoadingLocks, refetch: refetchLocks } = useReadContracts({
+    contracts: Array.from({ length: lockCount }, (_, i) => ({
+      ...contract,
+      functionName: 'getLock' as const,
+      args: [address!, BigInt(i)] as const,
+    })),
+    query: { enabled: !!address && lockCount > 0 },
+  })
 
-      const lockPromises = Array.from({ length: Number(userLockCount) }, (_, i) =>
-        useReadContract({
-          ...contract,
-          functionName: 'getLock',
-          args: [address as `0x${string}`, BigInt(i)],
-        }).data
-      )
+  // Keep each lock's on-chain id (its index), even if a read failed
+  const userLocks = (lockResults ?? []).flatMap((r, id) => {
+    if (r.status !== 'success') return []
+    const [lockAmount, lockTime, unlockTime, withdrawn] = r.result as readonly [bigint, bigint, bigint, boolean]
+    return [{
+      id,
+      amount: formatEther(lockAmount),
+      lockTime: Number(lockTime) * 1000,
+      unlockTime: Number(unlockTime) * 1000,
+      isUnlocking: unlockTime > BigInt(0),
+      withdrawn,
+    }]
+  })
 
-      const lockResults = await Promise.all(lockPromises)
-      const validLocks = lockResults
-        .filter((result): result is LockResult => result !== undefined)
-        .map(([amount, lockTime, unlockTime, withdrawn]) => ({
-          amount,
-          lockTime,
-          unlockTime,
-          withdrawn,
-        }))
-      setLocks(validLocks)
-    }
+  // Writes: each one waits for its receipt, then refreshes the reads
+  const { writeContractAsync } = useWriteContract()
+  const [isLocking, setIsLocking] = useState(false)
+  const [isInitiatingUnlock, setIsInitiatingUnlock] = useState(false)
+  const [isWithdrawing, setIsWithdrawing] = useState(false)
 
-    fetchLocks()
-  }, [address, userLockCount])
+  const waitFor = async (hash: `0x${string}`) => {
+    if (publicClient) await publicClient.waitForTransactionReceipt({ hash })
+  }
 
-  // Write contract functions
-  const { writeContract: lock, isPending: isLocking } = useWriteContract()
-  const { writeContract: initiateUnlock, isPending: isInitiatingUnlock } = useWriteContract()
-  const { writeContract: withdraw, isPending: isWithdrawing } = useWriteContract()
+  const refreshAll = async () => {
+    await Promise.all([refetchTotal(), refetchBalance(), refetchLockCount()])
+    await refetchLocks()
+  }
 
   const handleLock = async () => {
-    if (!amount || !address) return
+    if (!amount || !address || !wxmToken || !publicClient) return
+    setIsLocking(true)
     try {
-      await lock({
+      const value = parseEther(amount)
+      // lock() pulls WXM from the wallet, so the contract needs an allowance first
+      const allowance = await publicClient.readContract({
+        address: wxmToken,
+        abi: erc20Abi,
+        functionName: 'allowance',
+        args: [address, contract.address],
+      })
+      if (allowance < value) {
+        await waitFor(await writeContractAsync({
+          address: wxmToken,
+          abi: erc20Abi,
+          functionName: 'approve',
+          args: [contract.address, value],
+        }))
+      }
+      await waitFor(await writeContractAsync({
         ...contract,
         functionName: 'lock',
-        args: [parseEther(amount)],
-      })
+        args: [value],
+      }))
       setAmount('')
-      // Refresh locks after successful lock
-      const newLockCount = await useReadContract({
-        ...contract,
-        functionName: 'getLockCount',
-        args: [address as `0x${string}`],
-      }).data
-      if (newLockCount) {
-        setLockCount(Number(newLockCount))
-      }
+      await refreshAll()
     } catch (error) {
       console.error('Error locking tokens:', error)
+    } finally {
+      setIsLocking(false)
     }
   }
 
   const handleInitiateUnlock = async (lockId: number) => {
+    setIsInitiatingUnlock(true)
     try {
-      await initiateUnlock({
+      await waitFor(await writeContractAsync({
         ...contract,
         functionName: 'initiateUnlock',
         args: [BigInt(lockId)],
-      })
+      }))
+      await refreshAll()
     } catch (error) {
       console.error('Error initiating unlock:', error)
+    } finally {
+      setIsInitiatingUnlock(false)
     }
   }
 
   const handleWithdraw = async (lockId: number) => {
+    setIsWithdrawing(true)
     try {
-      await withdraw({
+      await waitFor(await writeContractAsync({
         ...contract,
         functionName: 'withdraw',
         args: [BigInt(lockId)],
-      })
+      }))
+      await refreshAll()
     } catch (error) {
       console.error('Error withdrawing tokens:', error)
+    } finally {
+      setIsWithdrawing(false)
     }
   }
 
@@ -160,14 +170,8 @@ export function useLocks() {
     unlockDelay: unlockDelay ? Number(unlockDelay) : 0,
     tokenAddress,
     tokenBalance: tokenBalance ? formatEther(tokenBalance) : '0',
-    userLocks: locks.map((lock, index) => ({
-      amount: formatEther(lock.amount),
-      lockTime: Number(lock.lockTime) * 1000,
-      unlockTime: Number(lock.unlockTime) * 1000,
-      isUnlocking: Number(lock.unlockTime) > 0,
-      withdrawn: lock.withdrawn,
-    })),
-    isLoading: isLoadingTotal || isLoadingDelay || isLoadingToken || isLoadingLockCount || isLoadingBalance,
+    userLocks,
+    isLoading: isLoadingTotal || isLoadingDelay || isLoadingToken || isLoadingLockCount || isLoadingBalance || isLoadingLocks,
     handleLock,
     handleInitiateUnlock,
     handleWithdraw,
@@ -175,4 +179,4 @@ export function useLocks() {
     isInitiatingUnlock,
     isWithdrawing,
   }
-} 
+}
