@@ -8,6 +8,7 @@ import { useState } from 'react'
 import { contract } from '@/lib/contract'
 
 interface Lock {
+  id: number
   amount: string
   lockTime: number
   unlockTime: number
@@ -143,11 +144,11 @@ export default function Dashboard() {
                     <div className="h-4 bg-white/10 rounded w-3/4"></div>
                   </div>
                 ) : userLocks?.length ? (
-                  userLocks.map((lock: Lock, index: number) => (
-                    <div key={index} className="glass-card p-6 hover:bg-white/10 transition-colors">
+                  userLocks.map((lock: Lock) => (
+                    <div key={lock.id} className="glass-card p-6 hover:bg-white/10 transition-colors">
                       <div className="space-y-4">
                         <div className="flex justify-between items-start">
-                          <p className="text-sm text-gray-400">Lock ID: {index}</p>
+                          <p className="text-sm text-gray-400">Lock ID: {lock.id}</p>
                           {lock.isUnlocking && (
                             <span className="px-2 py-1 text-xs font-medium bg-green-900/50 text-green-400 rounded-full">
                               Unlocking
@@ -178,7 +179,7 @@ export default function Dashboard() {
                         <div className="flex gap-2 mt-4">
                           {!lock.withdrawn && !lock.isUnlocking && (
                             <button
-                              onClick={() => handleInitiateUnlock(index)}
+                              onClick={() => handleInitiateUnlock(lock.id)}
                               disabled={isInitiatingUnlock}
                               className="gradient-button disabled:opacity-50 disabled:cursor-not-allowed"
                             >
@@ -187,7 +188,7 @@ export default function Dashboard() {
                           )}
                           {lock.isUnlocking && !lock.withdrawn && (
                             <button
-                              onClick={() => handleWithdraw(index)}
+                              onClick={() => handleWithdraw(lock.id)}
                               disabled={isWithdrawing}
                               className="gradient-button disabled:opacity-50 disabled:cursor-not-allowed"
                             >
