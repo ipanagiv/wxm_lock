@@ -18,7 +18,7 @@
     "react-dom": "^18.3.1",
     "react-hook-form": "^7.92.0",
     "viem": "^2.7.9",
-    "wagmi": "^2.5.7"
+    "wagmi": "^3.7.12"
   },
   "devDependencies": {
     "@types/node": "^20",
